@@ -10,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
 from pydantic import BaseModel, EmailStr, Field
 from tokvera import create_langgraph_tracer, finish_span, get_track_kwargs_from_trace_context, track_openai
+from app.sample_tickets import sample_tickets
 
 load_dotenv()
 
@@ -49,7 +50,12 @@ class TriageState(TypedDict, total=False):
     priority: str
     should_escalate: bool
     queue: str
+    suggested_owner: str
+    suggested_sla_hours: int
+    tone: str
+    short_reason: str
     summary: str
+    next_actions: list[str]
     trace_id: str
     run_id: str
     graph_handle: Any
@@ -71,6 +77,10 @@ def heuristic_classification(subject: str, message: str, plan: str) -> dict[str,
             "priority": "high",
             "should_escalate": True,
             "queue": "engineering",
+            "suggested_owner": "support-engineering",
+            "suggested_sla_hours": 2,
+            "tone": "urgent",
+            "short_reason": "incident language detected",
         }
     if any(word in text for word in ["invoice", "billing", "refund", "charge", "usage"]):
         return {
@@ -78,6 +88,10 @@ def heuristic_classification(subject: str, message: str, plan: str) -> dict[str,
             "priority": "high" if plan == "enterprise" else "medium",
             "should_escalate": plan == "enterprise",
             "queue": "billing",
+            "suggested_owner": "billing",
+            "suggested_sla_hours": 4 if plan == "enterprise" else 8,
+            "tone": "reassuring",
+            "short_reason": "billing language detected",
         }
     if any(word in text for word in ["feature", "roadmap", "support for", "integrate"]):
         return {
@@ -85,13 +99,42 @@ def heuristic_classification(subject: str, message: str, plan: str) -> dict[str,
             "priority": "low",
             "should_escalate": False,
             "queue": "product",
+            "suggested_owner": "product-ops",
+            "suggested_sla_hours": 24,
+            "tone": "consultative",
+            "short_reason": "feature request language detected",
         }
     return {
         "classification": "general",
         "priority": "medium" if plan == "enterprise" else "low",
         "should_escalate": False,
         "queue": "support",
+        "suggested_owner": "support",
+        "suggested_sla_hours": 6 if plan == "enterprise" else 12,
+        "tone": "helpful",
+        "short_reason": "default support route",
     }
+
+
+def build_next_actions(state: TriageState) -> list[str]:
+    actions = [
+        f"Assign to {state['suggested_owner']}",
+        f"Respond within {state['suggested_sla_hours']} hour{'s' if state['suggested_sla_hours'] != 1 else ''}",
+    ]
+
+    if state["classification"] == "billing":
+        actions.append("Review invoice changes, included usage, and overages")
+
+    if state["classification"] == "bug":
+        actions.append("Collect reproduction details, timestamps, and failing trace IDs")
+
+    if state["classification"] == "feature":
+        actions.append("Log the feature request for product feedback review")
+
+    if state["should_escalate"]:
+        actions.append(f"Escalate because the {state['plan']} plan requires faster handling")
+
+    return actions
 
 
 def classify_node(state: TriageState) -> TriageState:
@@ -117,7 +160,7 @@ def classify_node(state: TriageState) -> TriageState:
         messages=[
             {
                 "role": "system",
-                "content": "Classify the support ticket. Return minified JSON with keys classification, priority, should_escalate, queue. classification must be billing, bug, feature, or general. priority must be low, medium, or high. queue must be billing, engineering, product, or support.",
+                "content": "Classify the support ticket. Return minified JSON with keys classification, priority, should_escalate, queue, suggested_owner, suggested_sla_hours, tone, short_reason. classification must be billing, bug, feature, or general. priority must be low, medium, or high. queue must be billing, engineering, product, or support. tone must be reassuring, urgent, consultative, or helpful. suggested_sla_hours must be a number.",
             },
             {
                 "role": "user",
@@ -139,19 +182,25 @@ def classify_node(state: TriageState) -> TriageState:
         "priority": parsed.get("priority", fallback["priority"]),
         "should_escalate": parsed.get("should_escalate", fallback["should_escalate"]),
         "queue": parsed.get("queue", fallback["queue"]),
+        "suggested_owner": parsed.get("suggested_owner", fallback["suggested_owner"]),
+        "suggested_sla_hours": parsed.get("suggested_sla_hours", fallback["suggested_sla_hours"]),
+        "tone": parsed.get("tone", fallback["tone"]),
+        "short_reason": parsed.get("short_reason", fallback["short_reason"]),
     }
 
 
 def summarize_node(state: TriageState) -> TriageState:
     handle = tracer.start_node(state["graph_handle"], step_name="summarize_triage")
+    next_actions = build_next_actions(state)
     fallback_summary = (
         f"Route this ticket to {state['queue']}. Priority is {state['priority']}. "
-        f"Escalation required: {'yes' if state['should_escalate'] else 'no'}."
+        f"Escalation required: {'yes' if state['should_escalate'] else 'no'}. "
+        f"Owner: {state['suggested_owner']}."
     )
 
     if mock_mode or openai_client is None:
-        finish_span(handle, response={"summary": fallback_summary})
-        return {"summary": fallback_summary}
+        finish_span(handle, response={"summary": fallback_summary, "next_actions": next_actions})
+        return {"summary": fallback_summary, "next_actions": next_actions}
 
     tracked_client = track_openai(
         openai_client,
@@ -180,6 +229,10 @@ def summarize_node(state: TriageState) -> TriageState:
                         "priority": state["priority"],
                         "queue": state["queue"],
                         "should_escalate": state["should_escalate"],
+                        "suggested_owner": state["suggested_owner"],
+                        "suggested_sla_hours": state["suggested_sla_hours"],
+                        "tone": state["tone"],
+                        "next_actions": next_actions,
                     }
                 ),
             },
@@ -187,7 +240,7 @@ def summarize_node(state: TriageState) -> TriageState:
     )
     summary = completion.choices[0].message.content.strip() if completion.choices and completion.choices[0].message.content else fallback_summary
     finish_span(handle, response=completion, model=openai_model)
-    return {"summary": summary}
+    return {"summary": summary, "next_actions": next_actions}
 
 
 def build_graph():
@@ -202,13 +255,7 @@ def build_graph():
 
 compiled_graph = build_graph()
 
-demo_ticket = TicketPayload(
-    subject="Bug: team members cannot open traces",
-    message="Our support team sees a permissions error whenever they click a trace detail page.",
-    plan="enterprise",
-    customer_name="Ava",
-    customer_email="ava@example.com",
-)
+demo_ticket = TicketPayload(**sample_tickets[0])
 
 
 @app.get("/health")
@@ -219,6 +266,11 @@ def health() -> dict[str, Any]:
 @app.get("/api/demo-ticket")
 def get_demo_ticket() -> dict[str, Any]:
     return demo_ticket.model_dump()
+
+
+@app.get("/api/sample-tickets")
+def get_sample_tickets() -> list[dict[str, Any]]:
+    return sample_tickets
 
 
 @app.post("/api/triage")
@@ -240,11 +292,30 @@ def triage_ticket(ticket: TicketPayload) -> dict[str, Any]:
                 "priority": result["priority"],
                 "queue": result["queue"],
                 "should_escalate": result["should_escalate"],
+                "suggested_owner": result["suggested_owner"],
+                "suggested_sla_hours": result["suggested_sla_hours"],
             },
         )
         return {
             "trace_id": graph_handle.trace_id,
             "run_id": graph_handle.run_id,
+            "ticket": {
+                "subject": ticket.subject,
+                "plan": ticket.plan,
+                "customer_name": ticket.customer_name,
+                "customer_email": ticket.customer_email,
+            },
+            "triage": {
+                "classification": result["classification"],
+                "priority": result["priority"],
+                "queue": result["queue"],
+                "should_escalate": result["should_escalate"],
+                "suggested_owner": result["suggested_owner"],
+                "suggested_sla_hours": result["suggested_sla_hours"],
+                "tone": result["tone"],
+                "short_reason": result["short_reason"],
+            },
+            "next_actions": result["next_actions"],
             "classification": result["classification"],
             "priority": result["priority"],
             "queue": result["queue"],
