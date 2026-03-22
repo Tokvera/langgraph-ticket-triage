@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "langgraph-ticket-triage"
+version = "0.1.0"
+description = "LangGraph support ticket triage starter instrumented with Tokvera"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "email-validator>=2.2.0",
+  "fastapi>=0.115.6",
+  "langgraph>=0.2.62",
+  "langchain-openai>=0.2.14",
+  "openai>=1.59.7",
+  "python-dotenv>=1.0.1",
+  "tokvera>=0.2.9",
+  "uvicorn[standard]>=0.34.0"
+]
+
+[project.optional-dependencies]
+dev = [
+  "ruff>=0.8.6"
+]
+
+[tool.ruff]
+line-length = 100
