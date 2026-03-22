@@ -1,5 +1,7 @@
 # langgraph-ticket-triage
 
+[Quick start](#quick-start) · [Contributing](./CONTRIBUTING.md) · [License](./LICENSE)
+
 A Python + LangGraph starter that triages inbound support tickets, captures workflow decisions, and traces the graph execution with Tokvera.
 
 ## Why this repo matters
@@ -166,6 +168,10 @@ app/
 - persist workflow runs to a database
 - attach payload references or screenshots to Tokvera traces
 - add a small support console UI on top of the API
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md) for local setup, pull request expectations, and contribution scope.
 
 ## Suggested article angles
 
